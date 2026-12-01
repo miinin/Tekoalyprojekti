@@ -167,6 +167,8 @@ export const store = {
     const stats = store.getNodeStats();
     stats[nodeId] = { correct: correctCount, total: totalCount };
     localStorage.setItem('aivan_node_stats', JSON.stringify(stats));
+    // Myös uudelleen pelatun sarjan tulos (mitalit) pilveen heti.
+    store.syncClassroomProgress();
   },
 
   _generateSparksHash: (amount) => {
@@ -599,7 +601,25 @@ export const store = {
     }
   },
 
-  syncClassroomProgress: async () => {
+  // Samaan tapahtumaan (esim. yksi vastaus tai ostos) kuuluvat tallennuspyynnöt yhdistetään yhdeksi
+  // kirjoitukseksi, mikä säästää tietokannan lukuja. Kirjoitus lähtee heti, kun käynnissä oleva
+  // käsittely on päivittänyt kaikki tiedot, joten pilveen ei päädy puolivalmista tilannetta.
+  // Viive on tarkoituksella 0 ms: pidempi viive voisi hukata viimeisen muutoksen, kun sivu suljetaan.
+  // (queueMicrotask ei kävisi: se ehtisi ennen addSparksin jatkoa.)
+  _pendingSync: null,
+  syncClassroomProgress: () => {
+    if (!store._pendingSync) {
+      store._pendingSync = new Promise((resolve) => setTimeout(() => {
+        store._pendingSync = null;
+        resolve(store.writeClassroomProgressNow());
+      }, 0));
+    }
+    return store._pendingSync;
+  },
+
+  // Kirjoittaa tilanteen heti. Tavallisesti käytetään syncClassroomProgress-funktiota; tätä vain,
+  // kun kirjoituksen pitää lähteä ennen seuraavaa tietokantakirjoitusta.
+  writeClassroomProgressNow: async () => {
     const code = store.getClassroomCode();
     const nickname = store.getClassroomNickname();
     if (!code || !nickname) return;
@@ -783,7 +803,8 @@ export const store = {
 
         if (updated) {
             // Saadut palkinnot heti pilveen, jotta ne näkyvät opettajalle ja säilyvät uudelleen liityttäessä.
-            store.syncClassroomProgress();
+            // Heti eikä yhdistettynä: tallennuksen pitää lähteä ennen kuin palkinto kuitataan.
+            store.writeClassroomProgressNow();
             updateDoc(doc(db, "class_sessions", code, "players", nickname), {
               teacherGift: null,
               teacherBoostsGift: null
