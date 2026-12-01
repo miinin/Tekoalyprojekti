@@ -14,7 +14,10 @@ export default function Garage() {
   const [equipped, setEquipped] = useState({});
   const [hoveredItem, setHoveredItem] = useState(null);
   const tutorialSkipped = store.getTutorialSkipped();
-  const [isTutorialActive, setIsTutorialActive] = useState(!store.getTutorialCompleted() && !tutorialSkipped);
+  const [isTutorialActive, setIsTutorialActive] = useState(() => {
+    store.ensureTutorialPlayable();
+    return !store.getTutorialCompleted() && !tutorialSkipped;
+  });
   const [hideTutorialBox, setHideTutorialBox] = useState(false);
   const [showGreenPulse, setShowGreenPulse] = useState(false);
   const [flashScreen, setFlashScreen] = useState(false);

@@ -1,8 +1,8 @@
 /* eslint-disable react-hooks/purity */
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
-import { ShieldCheck, Lock, LogOut, Users, Settings, Play, Pause, Zap, Medal, Star, Maximize, X, AlertTriangle, Disc, Wrench, Info, ChevronDown, BookOpen, ChevronLeft, ChevronRight, CheckCircle2, EyeOff, Flag, SquareParking } from 'lucide-react';
+import { ShieldCheck, Lock, LogOut, Users, Settings, Play, Pause, Zap, Medal, Star, Maximize, X, AlertTriangle, Disc, Wrench, Info, ChevronDown, BookOpen, ChevronLeft, ChevronRight, CheckCircle2, EyeOff, Flag, SquareParking, TrendingUp } from 'lucide-react';
 import { db } from '../firebase';
 import { doc, getDoc, onSnapshot, collection, serverTimestamp, FieldPath } from 'firebase/firestore';
 import { categories } from '../data/questions';
@@ -108,6 +108,10 @@ const getTopic = (id) => topicDictionary[id] || "";
 
 
 const TEACHER_SESSION_KEY = 'aivan_teacher_session';
+// Palkinnon lähettämisen jälkeen napit ovat hetken pois käytöstä, ettei kipinöitä lähde vahingossa monta kertaa.
+const GIFT_COOLDOWN_MS = 1000;
+const GIFT_NOTICE_MS = 4000;
+const BOOST_NAMES = { red: 'Yritä uudelleen', yellow: 'Poisto', green: 'Vaihto' };
 
 export default function TeacherDashboard() {
   const navigate = useNavigate();
@@ -358,25 +362,55 @@ export default function TeacherDashboard() {
 
   // Palkinnot kirjoitetaan opettajan erässä. Säännöt sallivat erää kohti enintään 20 dokumenttitarkistusta,
   // joten koko luokan palkinnot lähetetään 15 oppilaan erissä.
-  const giveGifts = async (nicknames, field, makeGift) => {
-      if (!sessionCode) return;
+  // giftLock estää kaksoisklikkauksen jo ennen kuin napit ehtivät piirtyä pois käytöstä.
+  const giftLock = useRef(false);
+  const [giftBusy, setGiftBusy] = useState(false);
+  const [giftNotice, setGiftNotice] = useState(null);
+  useEffect(() => {
+      if (!giftNotice) return;
+      const timer = setTimeout(() => setGiftNotice(null), GIFT_NOTICE_MS);
+      return () => clearTimeout(timer);
+  }, [giftNotice]);
+
+  const giveGifts = async (targets, field, makeGift, what, toAll = false) => {
+      if (!sessionCode || giftLock.current || targets.length === 0) return;
+      giftLock.current = true;
+      setGiftBusy(true);
+      setGiftNotice(null);
       const tid = Date.now();
+      const offline = targets.filter(p => !isOnline(p)).length;
       try {
-          for (let i = 0; i < nicknames.length; i += 15) {
-              const chunk = nicknames.slice(i, i + 15);
+          for (let i = 0; i < targets.length; i += 15) {
+              const chunk = targets.slice(i, i + 15);
               await store.teacherBatch(sessionCode, sessionToken, (batch) => {
-                  chunk.forEach(nick => batch.set(doc(db, "class_sessions", sessionCode, "players", nick), { [field]: makeGift(tid + '_' + nick) }, { merge: true }));
+                  chunk.forEach(p => batch.set(doc(db, "class_sessions", sessionCode, "players", p.id), { [field]: makeGift(tid + '_' + p.id, p) }, { merge: true }));
               });
           }
+          let detail = '';
+          if (offline > 0) {
+              detail = !toAll
+                  ? 'Oppilas on offline-tilassa ja saa palkinnon, kun palaa peliin.'
+                  : offline === 1
+                      ? '1 oppilas on offline-tilassa ja saa palkinnon, kun palaa peliin.'
+                      : `${offline} oppilasta on offline-tilassa. He saavat palkinnon, kun palaavat peliin.`;
+          }
+          const receiver = !toAll
+              ? `oppilaalle ${targets[0].id}`
+              : `koko luokalle (${targets.length} ${targets.length === 1 ? 'oppilas' : 'oppilasta'})`;
+          setGiftNotice({ id: tid, title: `Lähetetty: ${what} ${receiver}`, detail });
       } catch (err) {
           console.error(err);
           alert('Palkinnon lähettäminen epäonnistui. Tarkista verkkoyhteys ja yritä uudelleen.');
       }
+      setTimeout(() => { giftLock.current = false; setGiftBusy(false); }, GIFT_COOLDOWN_MS);
   };
-  const giveSparks = (nickname, amount) => giveGifts([nickname], 'teacherGift', (id) => ({ amount, id }));
-  const giveBoost = (nickname, color, amount) => giveGifts([nickname], 'teacherBoostsGift', (id) => ({ color, amount, id }));
-  const giveSparksToAll = (amount) => giveGifts(visiblePlayers.map(p => p.id), 'teacherGift', (id) => ({ amount, id }));
-  const giveBoostToAll = (color, amount) => giveGifts(visiblePlayers.map(p => p.id), 'teacherBoostsGift', (id) => ({ color, amount, id }));
+  // Offline-oppilaan lunastamaton kipinälahja lasketaan mukaan uuteen, ettei uusi lahja korvaa vanhaa.
+  const sparkGift = (amount) => (id, p) => ({ amount: amount + (!isOnline(p) ? p.teacherGift?.amount || 0 : 0), id });
+  const boostGift = (color, amount) => (id) => ({ color, amount, id });
+  const giveSparks = (p, amount) => giveGifts([p], 'teacherGift', sparkGift(amount), `+${amount} kipinää`);
+  const giveBoost = (p, color, amount) => giveGifts([p], 'teacherBoostsGift', boostGift(color, amount), `+${amount} ${BOOST_NAMES[color]}`);
+  const giveSparksToAll = (amount) => giveGifts(visiblePlayers, 'teacherGift', sparkGift(amount), `+${amount} kipinää`, true);
+  const giveBoostToAll = (color, amount) => giveGifts(visiblePlayers, 'teacherBoostsGift', boostGift(color, amount), `+${amount} ${BOOST_NAMES[color]}`, true);
 
   useEffect(() => {
       if (!sessionCode) return;
@@ -678,26 +712,26 @@ export default function TeacherDashboard() {
                                 <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
                                     {/* Kipinät Kaikille */}
                                     <div style={{ display: 'flex', gap: '0.8rem', paddingRight: '1rem', borderRight: '2px solid #bae6fd' }}>
-                                        <button onClick={() => giveSparksToAll(50)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px solid #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.boxShadow='0 8px 15px rgba(2, 132, 199, 0.1)'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.boxShadow='0 4px 10px rgba(0,0,0,0.02)'}}>
+                                        <button className="gift-btn" disabled={giftBusy} onClick={() => giveSparksToAll(50)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px solid #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.boxShadow='0 8px 15px rgba(2, 132, 199, 0.1)'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.boxShadow='0 4px 10px rgba(0,0,0,0.02)'}}>
                                             +50 <Zap size={16} fill="#f59e0b" color="#f59e0b"/>
                                         </button>
-                                        <button onClick={() => giveSparksToAll(100)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px solid #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.boxShadow='0 8px 15px rgba(2, 132, 199, 0.1)'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.boxShadow='0 4px 10px rgba(0,0,0,0.02)'}}>
+                                        <button className="gift-btn" disabled={giftBusy} onClick={() => giveSparksToAll(100)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px solid #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.boxShadow='0 8px 15px rgba(2, 132, 199, 0.1)'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.boxShadow='0 4px 10px rgba(0,0,0,0.02)'}}>
                                             +100 <Zap size={16} fill="#f59e0b" color="#f59e0b"/>
                                         </button>
-                                        <button onClick={() => giveSparksToAll(500)} style={{ background: '#f8fafc', color: '#0284c7', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px solid #0ea5e9', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.boxShadow='0 8px 15px rgba(2, 132, 199, 0.1)'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.boxShadow='0 4px 10px rgba(0,0,0,0.02)'}}>
+                                        <button className="gift-btn" disabled={giftBusy} onClick={() => giveSparksToAll(500)} style={{ background: '#f8fafc', color: '#0284c7', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px solid #0ea5e9', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.boxShadow='0 8px 15px rgba(2, 132, 199, 0.1)'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.boxShadow='0 4px 10px rgba(0,0,0,0.02)'}}>
                                             +500 <Zap size={16} fill="#f59e0b" color="#f59e0b"/>
                                         </button>
                                     </div>
                                     
                                     {/* Apuvälineet Kaikille */}
                                     <div style={{ display: 'flex', gap: '0.8rem' }}>
-                                        <button onClick={() => giveBoostToAll('red', 1)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px dashed #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.borderColor='#0ea5e9'; e.currentTarget.style.color='#0ea5e9'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.borderColor='#7dd3fc'; e.currentTarget.style.color='#0369a1'}}>
+                                        <button className="gift-btn" disabled={giftBusy} onClick={() => giveBoostToAll('red', 1)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px dashed #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.borderColor='#0ea5e9'; e.currentTarget.style.color='#0ea5e9'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.borderColor='#7dd3fc'; e.currentTarget.style.color='#0369a1'}}>
                                             <ShieldCheck size={16} /> +1 Yritä uudelleen
                                         </button>
-                                        <button onClick={() => giveBoostToAll('yellow', 1)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px dashed #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.borderColor='#0ea5e9'; e.currentTarget.style.color='#0ea5e9'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.borderColor='#7dd3fc'; e.currentTarget.style.color='#0369a1'}}>
+                                        <button className="gift-btn" disabled={giftBusy} onClick={() => giveBoostToAll('yellow', 1)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px dashed #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.borderColor='#0ea5e9'; e.currentTarget.style.color='#0ea5e9'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.borderColor='#7dd3fc'; e.currentTarget.style.color='#0369a1'}}>
                                             <Disc size={16} /> +1 Poisto
                                         </button>
-                                        <button onClick={() => giveBoostToAll('green', 1)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px dashed #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.borderColor='#0ea5e9'; e.currentTarget.style.color='#0ea5e9'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.borderColor='#7dd3fc'; e.currentTarget.style.color='#0369a1'}}>
+                                        <button className="gift-btn" disabled={giftBusy} onClick={() => giveBoostToAll('green', 1)} style={{ background: 'white', color: '#0369a1', padding: '0.8rem 1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1rem', border: '1px dashed #7dd3fc', borderRadius: '12px', fontWeight: 'bold', cursor: 'pointer', transition: 'all 0.2s', boxShadow: '0 4px 10px rgba(0,0,0,0.02)' }} onMouseOver={e=>{e.currentTarget.style.transform='translateY(-2px)'; e.currentTarget.style.borderColor='#0ea5e9'; e.currentTarget.style.color='#0ea5e9'}} onMouseOut={e=>{e.currentTarget.style.transform='translateY(0)'; e.currentTarget.style.borderColor='#7dd3fc'; e.currentTarget.style.color='#0369a1'}}>
                                             <Wrench size={16} /> +1 Vaihto
                                         </button>
                                     </div>
@@ -730,16 +764,21 @@ export default function TeacherDashboard() {
                                         </div>
                                         
                                         {!isExpanded && (
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem' }}>
-                                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 'bold', fontSize: '1.1rem', color: '#d97706', background: '#fef3c7', padding: '0.4rem 0.8rem', borderRadius: '10px' }}>
-                                                    <Zap size={18} fill="#d97706" /> {p.sparks || 0}
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                                                <div title="Kipinät nyt: oppilaan tällä hetkellä käytettävissä olevat kipinät" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 'bold', fontSize: '1.1rem', color: '#d97706', background: '#fef3c7', padding: '0.4rem 0.8rem', borderRadius: '10px', whiteSpace: 'nowrap' }}>
+                                                    <Zap size={18} fill="#d97706" /> {p.sparks || 0} <span style={{ fontSize: '0.8rem' }}>nyt</span>
+                                                </div>
+                                                <div title="Tehtävistä yhteensä kerätyt kipinät. Ostokset eivät pienennä tätä, eikä mukana ole aloituskipinöitä tai opettajan lahjoja." style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 'bold', fontSize: '1.1rem', color: '#0369a1', background: '#e0f2fe', padding: '0.4rem 0.8rem', borderRadius: '10px', whiteSpace: 'nowrap' }}>
+                                                    <TrendingUp size={18} /> {store.getEarnedFromTasks(p)} <span style={{ fontSize: '0.8rem' }}>kerätty</span>
                                                 </div>
                                                 {p.globalStats && p.globalStats.attempts > 0 && (
                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 'bold', fontSize: '1rem', color: '#475569', background: '#f1f5f9', padding: '0.4rem 0.8rem', borderRadius: '10px' }}>
                                                         <CheckCircle2 size={16} color="#10b981" /> {p.globalStats.correct} / {p.globalStats.attempts}
                                                     </div>
                                                 )}
-                                                <ChevronDown size={20} color="#94a3b8" style={{ transform: 'rotate(0)', transition: 'transform 0.3s' }} />
+                                                </div>
+                                                <ChevronDown size={20} color="#94a3b8" style={{ flexShrink: 0, transform: 'rotate(0)', transition: 'transform 0.3s' }} />
                                             </div>
                                         )}
                                         
@@ -760,8 +799,13 @@ export default function TeacherDashboard() {
                                                 </div>
                                                 
                                                 <div style={{ display: 'flex', gap: '1rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
-                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 'bold', fontSize: '1.2rem', color: '#d97706', background: '#fef3c7', padding: '0.5rem 1rem', borderRadius: '12px', border: '1px solid #fde68a' }}>
-                                                        <Zap size={20} fill="#d97706" /> {p.sparks || 0}
+                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.15rem', color: '#d97706', background: '#fef3c7', padding: '0.5rem 1rem', borderRadius: '12px', border: '1px solid #fde68a' }}>
+                                                        <span style={{ fontSize: '0.75rem', fontWeight: 'bold' }}>Kipinät nyt</span>
+                                                        <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 'bold', fontSize: '1.2rem' }}><Zap size={20} fill="#d97706" /> {p.sparks || 0}</span>
+                                                    </div>
+                                                    <div title="Ostokset eivät pienennä tätä, eikä mukana ole aloituskipinöitä tai opettajan lahjoja." style={{ display: 'flex', flexDirection: 'column', gap: '0.15rem', color: '#0369a1', background: '#e0f2fe', padding: '0.5rem 1rem', borderRadius: '12px', border: '1px solid #bae6fd' }}>
+                                                        <span style={{ fontSize: '0.75rem', fontWeight: 'bold' }}>Kerätty tehtävistä yhteensä</span>
+                                                        <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 'bold', fontSize: '1.2rem' }}><TrendingUp size={20} /> {store.getEarnedFromTasks(p)}</span>
                                                     </div>
                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 'bold', fontSize: '1rem', color: '#334155', background: '#f1f5f9', padding: '0.5rem 0.8rem', borderRadius: '12px', border: '1px solid #e2e8f0', flexWrap: 'wrap' }}>
                                                         <Medal size={16} fill="#94a3b8" color="#64748b" title="Platina" /><span style={{color: '#64748b'}}>{p.medals?.platinum || 0}</span>
@@ -792,24 +836,24 @@ export default function TeacherDashboard() {
                                             
                                             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
                                                 <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
-                                                    <button onClick={() => giveSparks(p.id, 50)} style={{ background: '#f8fafc', color: '#475569', border: '1px solid #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#94a3b8'; e.currentTarget.style.color='#0f172a'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 50 Kipinää">
+                                                    <button className="gift-btn" disabled={giftBusy} onClick={() => giveSparks(p, 50)} style={{ background: '#f8fafc', color: '#475569', border: '1px solid #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#94a3b8'; e.currentTarget.style.color='#0f172a'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 50 Kipinää">
                                                         +50 <Zap size={14} fill="#f59e0b" color="#f59e0b" />
                                                     </button>
-                                                    <button onClick={() => giveSparks(p.id, 100)} style={{ background: '#f8fafc', color: '#475569', border: '1px solid #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#94a3b8'; e.currentTarget.style.color='#0f172a'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 100 Kipinää">
+                                                    <button className="gift-btn" disabled={giftBusy} onClick={() => giveSparks(p, 100)} style={{ background: '#f8fafc', color: '#475569', border: '1px solid #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#94a3b8'; e.currentTarget.style.color='#0f172a'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 100 Kipinää">
                                                         +100 <Zap size={14} fill="#f59e0b" color="#f59e0b" />
                                                     </button>
-                                                    <button onClick={() => giveSparks(p.id, 500)} style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #94a3b8', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#64748b'; e.currentTarget.style.color='#0f172a'}} onMouseOut={e=>{e.currentTarget.style.background='#f1f5f9'; e.currentTarget.style.borderColor='#94a3b8'; e.currentTarget.style.color='#334155'}} title="Anna 500 Kipinää!">
+                                                    <button className="gift-btn" disabled={giftBusy} onClick={() => giveSparks(p, 500)} style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #94a3b8', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#64748b'; e.currentTarget.style.color='#0f172a'}} onMouseOut={e=>{e.currentTarget.style.background='#f1f5f9'; e.currentTarget.style.borderColor='#94a3b8'; e.currentTarget.style.color='#334155'}} title="Anna 500 Kipinää!">
                                                         +500 <Zap size={14} fill="#f59e0b" color="#f59e0b" />
                                                     </button>
                                                 </div>
                                                 <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
-                                                    <button onClick={() => giveBoost(p.id, 'red', 1)} style={{ background: '#f8fafc', color: '#475569', border: '1px dashed #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#3b82f6'; e.currentTarget.style.color='#3b82f6'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 1 Yritä uudelleen -apu">
+                                                    <button className="gift-btn" disabled={giftBusy} onClick={() => giveBoost(p, 'red', 1)} style={{ background: '#f8fafc', color: '#475569', border: '1px dashed #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#3b82f6'; e.currentTarget.style.color='#3b82f6'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 1 Yritä uudelleen -apu">
                                                         <ShieldCheck size={14} /> +1 Yritä uudelleen
                                                     </button>
-                                                    <button onClick={() => giveBoost(p.id, 'yellow', 1)} style={{ background: '#f8fafc', color: '#475569', border: '1px dashed #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#3b82f6'; e.currentTarget.style.color='#3b82f6'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 1 Poisto">
+                                                    <button className="gift-btn" disabled={giftBusy} onClick={() => giveBoost(p, 'yellow', 1)} style={{ background: '#f8fafc', color: '#475569', border: '1px dashed #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#3b82f6'; e.currentTarget.style.color='#3b82f6'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 1 Poisto">
                                                         <Disc size={14} /> +1 Poisto
                                                     </button>
-                                                    <button onClick={() => giveBoost(p.id, 'green', 1)} style={{ background: '#f8fafc', color: '#475569', border: '1px dashed #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#3b82f6'; e.currentTarget.style.color='#3b82f6'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 1 Vaihto">
+                                                    <button className="gift-btn" disabled={giftBusy} onClick={() => giveBoost(p, 'green', 1)} style={{ background: '#f8fafc', color: '#475569', border: '1px dashed #cbd5e1', padding: '0.5rem 0.8rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '0.4rem', transition: 'all 0.2s', fontSize: '0.95rem' }} onMouseOver={e=>{e.currentTarget.style.background='white'; e.currentTarget.style.borderColor='#3b82f6'; e.currentTarget.style.color='#3b82f6'}} onMouseOut={e=>{e.currentTarget.style.background='#f8fafc'; e.currentTarget.style.borderColor='#cbd5e1'; e.currentTarget.style.color='#475569'}} title="Anna 1 Vaihto">
                                                         <Wrench size={14} /> +1 Vaihto
                                                     </button>
                                                 </div>
@@ -898,6 +942,18 @@ export default function TeacherDashboard() {
                         <button onClick={confirmModal.onConfirm} style={{ flex: 1, padding: 'clamp(0.6rem, 1.5vh, 1rem)', background: confirmModal.confirmColor || '#3b82f6', color: 'white', border: 'none', borderRadius: '12px', fontWeight: 'bold', fontSize: 'clamp(0.9rem, 2vh, 1.1rem)', cursor: 'pointer' }}>{confirmModal.confirmText}</button>
                         <button onClick={() => setConfirmModal(null)} style={{ padding: 'clamp(0.6rem, 1.5vh, 1rem) clamp(1rem, 2vh, 2rem)', background: 'transparent', border: '2px solid #cbd5e1', color: '#64748b', borderRadius: '12px', fontWeight: 'bold', fontSize: 'clamp(0.9rem, 2vh, 1.1rem)', cursor: 'pointer' }}>Peruuta</button>
                     </div>
+                </div>
+            </div>,
+            document.body
+        )}
+
+        {/* Vahvistus lähetetystä palkinnosta */}
+        {sessionCode && giftNotice && createPortal(
+            <div key={giftNotice.id} role="status" className="animate-fade-in" style={{ position: 'fixed', top: '1.2rem', left: 0, right: 0, margin: '0 auto', width: 'fit-content', maxWidth: 'min(600px, 92vw)', display: 'flex', alignItems: 'center', gap: '0.9rem', background: '#ecfdf5', border: '2px solid #10b981', color: '#065f46', padding: '0.9rem 1.4rem', borderRadius: '16px', boxShadow: '0 15px 35px rgba(6, 95, 70, 0.25)', zIndex: 99998, pointerEvents: 'none' }}>
+                <CheckCircle2 size={28} color="#10b981" style={{ flexShrink: 0 }} />
+                <div>
+                    <div style={{ fontWeight: 'bold', fontSize: '1.1rem' }}>{giftNotice.title}</div>
+                    {giftNotice.detail && <div style={{ fontSize: '0.95rem', marginTop: '0.2rem' }}>{giftNotice.detail}</div>}
                 </div>
             </div>,
             document.body

@@ -2,6 +2,9 @@ import { categories as defaultCategories } from '../data/questions';
 import { doc, setDoc, getDoc, updateDoc, onSnapshot, collection, serverTimestamp, addDoc, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 
+// Uuden pelin aloituskipinät. Riittävät juuri opastuksen ostokseen (Autotallin Siivous).
+const START_SPARKS = 200;
+
 // A simple abstraction over local storage that simulates an async backend like Firebase
 export const store = {
   // Check if there is an active co-op session
@@ -50,6 +53,7 @@ export const store = {
     if (!comps.includes(id)) {
       comps.push(id);
       localStorage.setItem('aivan_completions', JSON.stringify(comps));
+      store.syncClassroomProgress();
     }
   },
 
@@ -236,6 +240,25 @@ export const store = {
 
   completeTutorial: () => {
     localStorage.setItem('aivan_tutorial_completed', 'true');
+    store.syncClassroomProgress();
+  },
+
+  // Turvaverkko Autotallin opastukselle, jossa voi ostaa vain Siivouksen eikä muualle pääse ennen sitä.
+  // Jos tila on rikki (esim. aiemmin keskeneräisenä pilveen tallentunut ostos), oppilas jäisi jumiin:
+  // siivous on jo ostettu -> opastus merkitään suoritetuksi; kipinät eivät riitä -> palautetaan aloituskipinät.
+  ensureTutorialPlayable: () => {
+    if (store.getTutorialSkipped() || store.getTutorialCompleted()) return;
+    const room = store.getRoomCode();
+    let items = [];
+    try { items = JSON.parse(localStorage.getItem(room ? `aivan_items_${room}` : 'aivan_items')) || []; } catch { items = []; }
+    if (items.includes('g-clean')) {
+      store.completeTutorial();
+      return;
+    }
+    const key = room ? `aivan_sparks_${room}` : 'aivan_sparks';
+    if ((parseInt(localStorage.getItem(key), 10) || 0) >= START_SPARKS) return;
+    store._setSparksValue(key, START_SPARKS);
+    store.syncClassroomProgress();
   },
 
   // Luokkatilassa opastus on pakollinen, jos opettaja on sen valinnut (aivan_tutorial_skipped = false).
@@ -261,6 +284,7 @@ export const store = {
 
   completeMapTutorial: () => {
     localStorage.setItem('aivan_map_tutorial_completed', 'true');
+    store.syncClassroomProgress();
   },
 
   addSparks: async (amount) => {
@@ -311,13 +335,14 @@ export const store = {
     return true;
   },
 
+  // Ei synkronoi luokkaan: kutsuja (purchaseItem) lähettää tilanteen vasta, kun myös ostos on tallessa.
+  // Muuten pilveen jäisi tilanne, jossa kipinät on vähennetty mutta ostettu esine puuttuu.
   spendSparks: async (amount) => {
     const room = store.getRoomCode();
     const current = await store.getSparks();
     if (current >= amount) {
       const key = room ? `aivan_sparks_${room}` : 'aivan_sparks';
       store._setSparksValue(key, current - amount);
-      store.syncClassroomProgress();
       return true;
     }
     return false;
@@ -343,6 +368,7 @@ export const store = {
     const items = await store.getEquippedItems();
     items[category] = itemId;
     localStorage.setItem(key, JSON.stringify(items));
+    store.syncClassroomProgress();
     return true;
   },
 
@@ -352,25 +378,23 @@ export const store = {
     const items = await store.getEquippedItems();
     delete items[category];
     localStorage.setItem(key, JSON.stringify(items));
+    store.syncClassroomProgress();
     return true;
   },
 
   purchaseItem: async (itemId, price, category = null) => {
-    const success = await store.spendSparks(price);
-    if (success) {
-      const room = store.getRoomCode();
-      const key = room ? `aivan_items_${room}` : 'aivan_items';
-      const items = await store.getPurchasedItems();
-      if (!items.includes(itemId)) {
-        items.push(itemId);
-        localStorage.setItem(key, JSON.stringify(items));
-      }
-      if (category) {
-          await store.equipItem(itemId, category);
-      }
-      return true;
-    }
-    return false;
+    // Jo omistettua esinettä ei veloiteta uudelleen (esim. kaksoisklikkaus).
+    if ((await store.getPurchasedItems()).includes(itemId)) return true;
+    if (!(await store.spendSparks(price))) return false;
+    const room = store.getRoomCode();
+    const key = room ? `aivan_items_${room}` : 'aivan_items';
+    const items = await store.getPurchasedItems();
+    items.push(itemId);
+    localStorage.setItem(key, JSON.stringify(items));
+    // equipItem synkronoi koko ostoksen kerralla.
+    if (category) await store.equipItem(itemId, category);
+    else store.syncClassroomProgress();
+    return true;
   },
 
   hasProgress: () => {
@@ -641,6 +665,17 @@ export const store = {
     }
   },
 
+  // Oppilaan tehtävistä tähän mennessä keräämät kipinät (opettajan paneeliin): kysymyskohtaisten
+  // ennätysten summa. Ostokset eivät pienennä sitä, eikä siihen lasketa aloituskipinöitä tai lahjoja.
+  getEarnedFromTasks: (player) => {
+    try {
+      const records = JSON.parse(player?.rawData?.aivan_question_records || '{}');
+      return Object.values(records).reduce((sum, v) => sum + (Number(v) || 0), 0);
+    } catch {
+      return 0;
+    }
+  },
+
   // --- OPETTAJAN KIRJOITUKSET ---
   // Tietokannan säännöt vaativat, että jokaisessa opettajan kirjoituserässä on mukana
   // class_sessions/{code}/private/auth -dokumentin kirjoitus luokan avaimella (token).
@@ -747,6 +782,8 @@ export const store = {
         }
 
         if (updated) {
+            // Saadut palkinnot heti pilveen, jotta ne näkyvät opettajalle ja säilyvät uudelleen liityttäessä.
+            store.syncClassroomProgress();
             updateDoc(doc(db, "class_sessions", code, "players", nickname), {
               teacherGift: null,
               teacherBoostsGift: null
@@ -803,6 +840,10 @@ export const store = {
               store.clearSinglePlayer();
               store.setClassroomCode(upperCode, nickname);
               
+              // Aloituskipinät ennen ensimmäistä synkronointia: pilveen ei saa koskaan jäädä
+              // uutta oppilasta ilman niitä, koska uudelleen liittyminen palauttaa pilven tilanteen.
+              store._setSparksValue('aivan_sparks', START_SPARKS);
+
               if (store.getTutorialSkipped()) {
                   store.grantSkipTutorialRewards();
               }

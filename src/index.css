@@ -1013,3 +1013,9 @@ button:active {
 }
 .teacher-start__msg--error { background: #fef2f2; border: 1px solid #fecaca; color: #dc2626; }
 .teacher-start__msg--info { background: #f0f9ff; border: 1px solid #bae6fd; color: #0369a1; justify-content: center; }
+
+/* Opettajan palkintonapit lähetyksen ja sitä seuraavan lyhyen tauon aikana */
+.gift-btn:disabled {
+  opacity: 0.45;
+  cursor: wait !important;
+}
